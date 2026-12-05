@@ -20,7 +20,10 @@ import * as ThreadManagementService from "./orchestration-v2/ThreadManagementSer
 import * as ProjectService from "./project/ProjectService.ts";
 
 const NO_STORE = { "cache-control": "no-store" };
-const DEFAULT_WORKSPACE_DIR = NodePath.join(NodeOS.homedir(), ".t3", "centrifuge-review-workspace");
+const DEFAULT_WORKSPACE_DIR = NodePath.join(
+  process.env.T3CODE_HOME || NodePath.join(NodeOS.homedir(), ".t3-centrifuge"),
+  "centrifuge-review-workspace",
+);
 const DEFAULT_PROJECT_TITLE = "Centrifuge Review";
 const DEFAULT_PROVIDER = "codex";
 const DEFAULT_MODEL = "gpt-5.6-luna";
