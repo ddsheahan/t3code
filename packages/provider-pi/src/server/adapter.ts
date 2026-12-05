@@ -365,6 +365,15 @@ type PiMessageTokenUsage = Pick<
   "inputTokens" | "cachedInputTokens" | "outputTokens"
 >;
 
+interface PiTurnUsageTotals {
+  messages: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheCreationTokens: number;
+  outputTokens: number;
+  models: Set<string>;
+}
+
 interface ActivePiTurn {
   readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly providerTurn: OrchestrationV2ProviderTurn;
@@ -384,6 +393,8 @@ interface ActivePiTurn {
   latestCompactionAfterTokens: number | null;
   lastLiveUsedTokens: number | null;
   lastMessageUsage: PiMessageTokenUsage | undefined;
+  /** Sum of every finished assistant message's usage in this turn. */
+  readonly turnUsage: PiTurnUsageTotals;
   settleProbeGeneration: number;
   /** An extension may start compaction immediately after Pi emits agent_settled. */
   settleWhenIdle: boolean;
@@ -1051,10 +1062,23 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const maxTokens = nonNegativeInteger(contextUsage, "contextWindow");
         const usedTokens =
           nonNegativeInteger(contextUsage, "tokens") ?? fallbackUsedTokens ?? undefined;
-        if (usedTokens === undefined || maxTokens === undefined || maxTokens === 0)
-          return undefined;
-        // Stats `tokens` are whole-session totals; the breakdown comes from the turn's last message.
-        return { usedTokens, maxTokens, ...messageUsage, updatedAt: DateTime.formatIso(updatedAt) };
+        if (usedTokens !== undefined && maxTokens !== undefined && maxTokens > 0) {
+          // Stats `tokens` are whole-session totals; the breakdown comes from the turn's last message.
+          return {
+            usedTokens,
+            maxTokens,
+            ...messageUsage,
+            updatedAt: DateTime.formatIso(updatedAt),
+          };
+        }
+        // Pi omits contextUsage for models without a known context window; keep the message breakdown.
+        if (messageUsage?.inputTokens === undefined) return undefined;
+        return {
+          usedTokens: usedTokens ?? messageUsage.inputTokens + (messageUsage.outputTokens ?? 0),
+          maxTokens: contextWindow !== null && contextWindow > 0 ? contextWindow : null,
+          ...messageUsage,
+          updatedAt: DateTime.formatIso(updatedAt),
+        };
       };
 
       const readTokenUsage = (turn: ActivePiTurn, updatedAt: DateTime.Utc) =>
@@ -2137,6 +2161,22 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             status: interrupted ? "interrupted" : failure !== null ? "failed" : "completed",
             completedAt,
             ...(tokenUsage === undefined ? {} : { tokenUsage }),
+            ...(turn.turnUsage.messages === 0
+              ? {}
+              : {
+                  turnTokenUsage: {
+                    usageScope: "main_agent" as const,
+                    usageStatus: interrupted ? ("partial" as const) : ("complete" as const),
+                    inputTokens: turn.turnUsage.inputTokens,
+                    cachedInputTokens: turn.turnUsage.cachedInputTokens,
+                    cacheCreationTokens: turn.turnUsage.cacheCreationTokens,
+                    outputTokens: turn.turnUsage.outputTokens,
+                    hasSubagents: false,
+                    ...(turn.turnUsage.models.size === 0
+                      ? {}
+                      : { models: [...turn.turnUsage.models] }),
+                  },
+                }),
             ...(turn.reportedModel === undefined ? {} : { model: turn.reportedModel }),
           },
         });
@@ -2419,6 +2459,22 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const reportedModelId = recordString(message, "model");
             if (reportedProvider && reportedModelId) {
               turn.reportedModel = `${reportedProvider}/${reportedModelId}`;
+            }
+            // Some providers (openai-codex) stream zero usage and fill it only on the final message.
+            const finalUsage = recordField(message, "usage");
+            const finalMessageUsage = piMessageTokenUsage(finalUsage);
+            if (
+              finalMessageUsage.inputTokens !== undefined ||
+              finalMessageUsage.outputTokens !== undefined
+            ) {
+              turn.lastMessageUsage = finalMessageUsage;
+              const totals = turn.turnUsage;
+              totals.messages += 1;
+              totals.inputTokens += finalMessageUsage.inputTokens ?? 0;
+              totals.cachedInputTokens += finalMessageUsage.cachedInputTokens ?? 0;
+              totals.cacheCreationTokens += nonNegativeInteger(finalUsage, "cacheWrite") ?? 0;
+              totals.outputTokens += finalMessageUsage.outputTokens ?? 0;
+              if (reportedModelId?.trim()) totals.models.add(reportedModelId.trim());
             }
             if (recordString(message, "stopReason") === "error" && turn.failure === null) {
               turn.failure = makeProviderFailure({
@@ -3586,6 +3642,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               latestCompactionAfterTokens: null,
               lastLiveUsedTokens: null,
               lastMessageUsage: undefined,
+              turnUsage: {
+                messages: 0,
+                inputTokens: 0,
+                cachedInputTokens: 0,
+                cacheCreationTokens: 0,
+                outputTokens: 0,
+                models: new Set(),
+              },
               settleProbeGeneration: 0,
               settleWhenIdle: false,
               compactionCancelled: false,
